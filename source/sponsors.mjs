@@ -5,7 +5,6 @@ import {isDeepStrictEqual} from 'node:util';
 
 const query = `query PublicSponsors($cursor: String) {
   user(login: "joshjarm") {
-    sponsorsListing { isPublic activeGoal { kind targetValue percentComplete description title } }
     sponsorshipsAsMaintainer(first: 100, after: $cursor, activeOnly: true, includePrivate: false) {
       nodes { sponsorEntity { ... on User { login } ... on Organization { login } } }
       pageInfo { hasNextPage endCursor }
@@ -13,24 +12,48 @@ const query = `query PublicSponsors($cursor: String) {
   }
 }`;
 
-function collect() {
+// The Actions token can read public sponsorships but not sponsorsListing.
+// Read the count goal once from the signed-out page, including progress
+// from anonymous sponsors. Never infer progress from the public names.
+async function publicGoal() {
+  const url = 'https://github.com/sponsors/joshjarm';
+  const response = await fetch(url, {
+    headers: {'Accept-Language':'en'},
+    signal: AbortSignal.timeout(15000),
+    redirect: 'manual'
+  });
+  // Distinguish an unpublished listing from a public one without a goal.
+  if (response.status === 404) return undefined;
+  if (!response.ok) throw Error('Sponsors page returned HTTP ' + response.status);
+  const html = await response.text();
+  if (!html.includes('property="og:url" content="' + url + '"')) {
+    throw Error('Unexpected Sponsors page');
+  }
+  // Only export monthly sponsor counts, never financial goals.
+  const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  const progress = text.match(/(\d+(?:\.\d+)?)% towards (([\d,]+) monthly sponsors?) goal\b/);
+  if (!progress) return null;
+  const [, percent, title, count] = progress;
+  const target = Number(count.replaceAll(',', ''));
+  if (!Number.isSafeInteger(target) || target < 1 || Number(percent) > 100) return null;
+  const copy = html.match(/have [\d,]+ monthly sponsors?\s*<\/span>\s*<\/label>\s*<p[^>]*>\s*<span[^>]*>([^<]*)<\/span>/);
+  const description = (copy?.[1] ?? '').trim()
+    .replaceAll('&#39;', "'").replaceAll('&quot;', '"')
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+  return {target, percent:Number(percent), description, title};
+}
+
+async function collect() {
+  const goal = await publicGoal();
+  if (goal === undefined) return {goal:null, sponsors:[]};
   const names = new Set();
-  let cursor, goal;
+  let cursor;
   do {
     const args = ['api','graphql','-f','query='+query];
     if (cursor) args.push('-f','cursor='+cursor);
     const {data,errors} = JSON.parse(execFileSync('gh', args, {encoding: 'utf8'}));
     if (errors || !data?.user) throw Error('Could not read the public listing');
-    const {sponsorsListing, sponsorshipsAsMaintainer: page} = data.user;
-    if (!sponsorsListing?.isPublic) return {goal:null, sponsors:[]};
-    const active = sponsorsListing.activeGoal;
-    // Only reflect count-based goals. Never export financial details.
-    goal = active?.kind === 'TOTAL_SPONSORS_COUNT' ? {
-      target: active.targetValue,
-      percent: active.percentComplete,
-      description: active.description,
-      title: active.title
-    } : null;
+    const page = data.user.sponsorshipsAsMaintainer;
     for (const row of page.nodes) {
       const name = row?.sponsorEntity?.login;
       if (name && /^[a-z0-9-]{1,39}$/i.test(name)) names.add(name);
@@ -65,6 +88,6 @@ function publish(snapshot) {
   git(['push','origin',commit+':'+ref]);
 }
 
-const snapshot = collect();
+const snapshot = await collect();
 if (process.argv.includes('--publish')) publish(snapshot);
 else process.stdout.write(JSON.stringify(snapshot,null,2)+'\n');
